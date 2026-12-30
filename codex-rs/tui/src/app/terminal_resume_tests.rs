@@ -396,6 +396,91 @@ async fn windows_conpty_recovery_registers_again_with_each_pane_token() -> anyho
 
 #[cfg(any(unix, windows))]
 #[tokio::test]
+async fn fresh_reporters_register_the_same_saved_idle_thread() -> color_eyre::Result<()> {
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let exe = test_executable(bin.path())?;
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut session = confirmed_session(project.path());
+    let id = session.thread_id.to_string();
+    let cwd = session.cwd.to_abs_path()?;
+    let cwd = report_path(cwd.as_path())
+        .map(|path| format!(":cwd={}", STANDARD.encode(path)))
+        .unwrap_or_default();
+    let rollout = project.path().join("saved.jsonl");
+    std::fs::write(&rollout, "saved thread fixture\n")?;
+    session.rollout_path = Some(rollout);
+    app.enqueue_primary_thread_session(session, Vec::new())
+        .await?;
+    assert!(!app.chat_widget.has_persistable_activity());
+
+    let authenticate = |output: &[u8], token: &str, expected_action: &str| {
+        let output = std::str::from_utf8(output).unwrap();
+        assert_eq!(output.matches("\x1b]7577;").count(), 1);
+        assert!(!output.contains(token));
+        let frame = output
+            .strip_prefix("\x1b]7577;")
+            .and_then(|frame| frame.strip_suffix("\x1b\\"))
+            .unwrap();
+        let (body, mac) = frame.rsplit_once(":mac=").unwrap();
+        assert_eq!(
+            mac,
+            format!("{:x}", Sha256::digest(format!("{body}:{token}")))
+        );
+        let pid = format!("pid={}:time=", std::process::id());
+        let (time, action) = body
+            .strip_prefix(pid.as_str())
+            .unwrap()
+            .split_once(':')
+            .unwrap();
+        assert!(time.parse::<i64>().unwrap() > 0);
+        assert_eq!(action, expected_action);
+    };
+
+    // The same saved thread stays idle across both CLI modes and both pane credentials.
+    for no_daemon in [false, true] {
+        let argv = [exe.to_str().unwrap(), "resume", &id]
+            .into_iter()
+            .chain(no_daemon.then_some("--no-daemon"))
+            .map(|arg| STANDARD.encode(arg))
+            .collect::<Vec<_>>()
+            .join(",");
+        let expected_set = format!("argv={argv}{cwd}");
+        for attempt in 0..2 {
+            let token = format!("{TOKEN}-{no_daemon}-{attempt}");
+            let mut reporter = Reporter::new(Launch::new(token.clone(), &exe, no_daemon).unwrap());
+            let mut output = Vec::new();
+
+            reporter.update_from_app(&app, &mut output).await;
+            assert!(output.is_empty());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), reporter.check_save()).await?,
+                Some(())
+            );
+            assert!(
+                reporter.eligible,
+                "the unchanged saved idle thread is eligible"
+            );
+            reporter.update_from_app(&app, &mut output).await;
+            authenticate(&output, &token, &expected_set);
+
+            output.clear();
+            reporter.update_from_app(&app, &mut output).await;
+            assert!(output.is_empty());
+            reporter.clear(&mut output);
+            authenticate(&output, &token, "clear=1");
+
+            output.clear();
+            reporter.clear(&mut output);
+            assert!(output.is_empty());
+        }
+    }
+    assert!(!app.chat_widget.has_persistable_activity());
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
 async fn saved_chat_switch_handoff_and_clear() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut chat = test_thread_session(ThreadId::new(), dir.path().to_owned());

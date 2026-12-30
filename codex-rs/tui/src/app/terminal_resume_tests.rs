@@ -11,8 +11,7 @@ use pretty_assertions::assert_eq;
 const TOKEN: &str = "test-pane-token-0123456789";
 
 fn launch(token: String, path: &Path) -> Option<Launch> {
-    let exe = AbsolutePathBuf::from_absolute_path_checked(path).unwrap();
-    Launch::new(token, &exe, /*no_daemon*/ true)
+    Launch::new(token, path, /*no_daemon*/ true)
 }
 
 #[test]
@@ -51,13 +50,17 @@ fn windows_tests_local_exe_spelling_and_aliases() -> std::io::Result<()> {
     let exe = test_executable(dir.path())?;
     let exe_text = exe.to_str().unwrap();
     let verbatim = PathBuf::from(format!(r"\\?\{exe_text}"));
-    let launch = launch(TOKEN.into(), &verbatim).unwrap();
-    assert_eq!(launch.executable, exe_text);
-    assert!(!format!("{launch:?}").contains(TOKEN));
-    assert!(windows::inspect_executable(&exe).is_some());
+    let accepted = launch(TOKEN.into(), &verbatim).unwrap();
+    assert_eq!(accepted.executable, exe_text);
+    assert!(!format!("{accepted:?}").contains(TOKEN));
+    assert!(accepted.identity.matches_wire_path(&exe));
+    let different = dir.path().join("different.exe");
+    std::fs::write(&different, "fixture")?;
+    assert!(windows::ExecutableIdentity::capture(&verbatim, &different).is_none());
     let alias = dir.path().join("another name.exe");
     std::fs::hard_link(&exe, &alias)?;
-    assert!(windows::inspect_executable(&exe).is_none());
+    assert!(!accepted.identity.matches_wire_path(&exe));
+    assert!(launch(TOKEN.into(), &verbatim).is_none());
     std::fs::remove_file(alias)?;
 
     for name in [
@@ -75,11 +78,49 @@ fn windows_tests_local_exe_spelling_and_aliases() -> std::io::Result<()> {
         r"\codex.exe",
         r"\\server\share\codex.exe",
         r"\\?\UNC\server\share\codex.exe",
+        r"\\?\C:\literal.\codex.exe",
         r"\\.\C:\codex.exe",
         r"\\?\GLOBALROOT\Device\HarddiskVolume1\codex.exe",
     ] {
         assert!(windows::executable_path(Path::new(path)).is_none());
     }
+    let long = PathBuf::from(format!(
+        r"\\?\C:\{}\{}\codex.exe",
+        "a".repeat(130),
+        "b".repeat(130)
+    ));
+    assert!(launch(TOKEN.into(), &long).is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_resolved_cwd_does_not_hide_the_logical_checkout() -> anyhow::Result<()> {
+    let checkout = tempfile::tempdir()?;
+    let external = tempfile::tempdir()?;
+    let git = checkout.path().join(".git");
+    std::fs::create_dir(&git)?;
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+    let cwd = checkout.path().join("linked-workspace");
+    if let Err(err) = std::os::windows::fs::symlink_dir(external.path(), &cwd) {
+        if err.raw_os_error() == Some(1314) {
+            // Workstations without Developer Mode require a symlink privilege.
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+
+    let exe = test_executable(checkout.path())?;
+    let mut session = confirmed_session(&cwd);
+    session.permission_profile = PermissionProfile::read_only();
+    Arc::make_mut(session.confirmed_permissions.as_mut().unwrap()).profile =
+        session.permission_profile.clone();
+    assert!(
+        WriteAccess::for_session(&session)
+            .unwrap()
+            .allows_installation(&exe)
+            .is_none()
+    );
     Ok(())
 }
 
@@ -165,44 +206,67 @@ fn test_executable(dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-#[tokio::test]
-async fn windows_conpty_transports_authenticated_resume_and_clear() -> color_eyre::Result<()> {
+const CONPTY_FIXTURE: &str = "app::terminal_resume::tests::windows_conpty_reporter_fixture";
+
+#[cfg(windows)]
+#[test]
+fn windows_conpty_reporter_fixture() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use clap::Parser as _;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Console::ENABLE_PROCESSED_OUTPUT;
     use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     use windows_sys::Win32::System::Console::GetConsoleMode;
     use windows_sys::Win32::System::Console::SetConsoleMode;
 
-    const CHILD: &str = "CODEX_TEST_RESUME_CONPTY_CHILD";
-    const TEST: &str =
-        "app::terminal_resume::tests::windows_conpty_transports_authenticated_resume_and_clear";
-    let id = ThreadId::from_string("00000000-0000-0000-0000-000000000757")?;
-    let next = ThreadId::from_string("00000000-0000-0000-0000-000000000758")?;
-    if let Some(exe) = std::env::var_os(CHILD) {
-        use std::os::windows::io::AsRawHandle;
-
-        assert!(crate::terminal_capabilities::can_report_program_resume());
-        let handle = std::io::stdout().as_raw_handle();
-        let mut mode = 0;
-        // SAFETY: stdout is attached to the test-owned pseudoconsole.
-        assert_ne!(unsafe { GetConsoleMode(handle, &mut mode) }, 0);
-        let mode = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        assert_ne!(unsafe { SetConsoleMode(handle, mode) }, 0);
-
-        let cwd = PathUri::from_host_native_path(std::env::current_dir()?)?;
-        let mut reporter = Reporter::new(launch(TOKEN.into(), Path::new(&exe)).unwrap());
-        let mut out = std::io::stdout();
-        reporter.publish(Some((id, &cwd)), &mut out);
-        reporter.clear(&mut out);
-        reporter.publish(Some((next, &cwd)), &mut out);
+    let Ok(executable) = std::env::var("CODEX_TEST_RESUME_EXE") else {
         return Ok(());
+    };
+    let token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV)?;
+    let id = ThreadId::from_string(&std::env::var("CODEX_TEST_RESUME_ID")?)?;
+    let mode = std::env::var("CODEX_TEST_RESUME_MODE")?;
+    let mut cli = crate::Cli::try_parse_from(
+        ["codex"]
+            .into_iter()
+            .chain((!mode.is_empty()).then_some(mode.as_str())),
+    )?;
+    cli.configure_terminal_resume(Some(token), Some(Path::new(&executable)));
+    let mut reporter = Reporter::new(cli.terminal_resume.context("no ConPTY reporter")?);
+    let mut out = std::io::stdout();
+    let handle = out.as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: stdout is attached to the test-owned pseudoconsole.
+    assert_ne!(unsafe { GetConsoleMode(handle, &mut mode) }, 0);
+    let mode = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    assert_ne!(unsafe { SetConsoleMode(handle, mode) }, 0);
+
+    let cwd = PathUri::from_host_native_path(std::env::current_dir()?)?;
+    reporter.publish(Some((id, &cwd)), &mut out);
+    if std::env::var_os("CODEX_TEST_RESUME_QUIT").is_none() {
+        // A lost pane has no opportunity to send a graceful clear.
+        loop {
+            std::thread::park();
+        }
     }
+    reporter.clear(&mut out);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_conpty_recovery_registers_again_with_each_pane_token() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use anyhow::ensure;
+    use codex_utils_pty::ChildFds;
+    use codex_utils_pty::TerminalSize;
 
     let dir = tempfile::tempdir()?;
-    let cwd = dir.path().join("workspace & \u{6d4b}\u{8bd5}");
+    let cwd = dir.path().join("workspace ' & \u{6d4b}\u{8bd5}");
     std::fs::create_dir(&cwd)?;
+    let cwd = dunce::canonicalize(cwd)?;
     let exe = test_executable(dir.path())?;
     let program = std::env::current_exe()?;
-    let args = ["--exact", TEST, "--nocapture"].map(str::to_owned);
+    let args = ["--exact", CONPTY_FIXTURE, "--nocapture"].map(str::to_owned);
     let mut env = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .filter(|(key, _)| {
@@ -211,55 +275,115 @@ async fn windows_conpty_transports_authenticated_resume_and_clear() -> color_eyr
                 .any(|allowed| key.eq_ignore_ascii_case(allowed))
         })
         .collect::<std::collections::HashMap<_, _>>();
-    env.insert(CHILD.into(), exe.to_str().unwrap().into());
     env.insert("TERM".into(), "xterm-256color".into());
-    let mut spawned = codex_utils_pty::spawn_pty_process(
-        program.as_os_str(),
-        &args,
-        &cwd,
-        &env,
-        /*arg0*/ &None,
-        codex_utils_pty::TerminalSize {
-            rows: 24,
-            cols: 100,
-        },
-        codex_utils_pty::ChildFds::Inherited(&[]),
-    )
-    .await?;
-    let output = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut output = Vec::new();
-        while let Some(bytes) = spawned.stdout_rx.recv().await {
-            output.extend(bytes);
+
+    for backend in ["", "--no-daemon"] {
+        let id = ThreadId::new().to_string();
+        let initial = [exe.to_str().unwrap(), "resume", &id]
+            .into_iter()
+            .chain((!backend.is_empty()).then_some(backend))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut replay = initial.clone();
+        for attempt in 0..3 {
+            let quit = attempt == 2;
+            let token = format!("{TOKEN}{backend}-{attempt}");
+            let wire = &replay[0];
+            env.insert("CODEX_TEST_RESUME_EXE".into(), format!(r"\\?\{wire}"));
+            env.insert("CODEX_TEST_RESUME_ID".into(), replay[2].clone());
+            env.insert(
+                "CODEX_TEST_RESUME_MODE".into(),
+                replay.get(3).cloned().unwrap_or_default(),
+            );
+            env.insert(codex_arg0::TERMINAL_RESUME_TOKEN_ENV.into(), token.clone());
+            if quit {
+                env.insert("CODEX_TEST_RESUME_QUIT".into(), "1".into());
+            } else {
+                env.remove("CODEX_TEST_RESUME_QUIT");
+            }
+
+            let mut child = codex_utils_pty::spawn_pty_process(
+                program.as_os_str(),
+                &args,
+                &cwd,
+                &env,
+                /*arg0*/ &None,
+                TerminalSize::default(),
+                ChildFds::Inherited(&[]),
+            )
+            .await?;
+            let captured = tokio::time::timeout(Duration::from_secs(15), async {
+                let wanted = if quit { 2 } else { 1 };
+                let mut output = Vec::new();
+                while let Some(bytes) = child.stdout_rx.recv().await {
+                    output.extend(bytes);
+                    let rendered = String::from_utf8_lossy(&output);
+                    ensure!(
+                        !rendered.contains(&token),
+                        "pane token reached the terminal"
+                    );
+                    let frames = rendered
+                        .split("\x1b]7577;")
+                        .skip(1)
+                        .filter_map(|tail| tail.split_once("\x1b\\").map(|(frame, _)| frame))
+                        .collect::<Vec<_>>();
+                    if frames.len() < wanted {
+                        continue;
+                    }
+                    ensure!(frames.len() == wanted, "unexpected resume frame count");
+                    return frames
+                        .into_iter()
+                        .map(|frame| {
+                            let (body, mac) = frame.rsplit_once(":mac=").context("missing MAC")?;
+                            let digest = Sha256::digest(format!("{body}:{token}"));
+                            ensure!(mac == format!("{digest:x}"), "wrong pane MAC");
+                            let (pid, remainder) =
+                                body.split_once(":time=").context("missing time")?;
+                            let pid = pid.strip_prefix("pid=").context("missing PID")?;
+                            ensure!(pid.parse::<u32>()? > 0);
+                            let (_, action) =
+                                remainder.split_once(':').context("missing action")?;
+                            Ok(action.to_owned())
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>();
+                }
+                anyhow::bail!(
+                    "ConPTY closed before reporting: {}",
+                    String::from_utf8_lossy(&output)
+                )
+            })
+            .await;
+            if !quit || !matches!(captured, Ok(Ok(_))) {
+                child.session.terminate();
+            }
+            let actions = captured.context("ConPTY timed out waiting for OSC 7577")??;
+            let (argv, reported_cwd) = actions[0]
+                .strip_prefix("argv=")
+                .and_then(|action| action.split_once(":cwd="))
+                .context("missing argv or cwd")?;
+            replay = argv
+                .split(',')
+                .map(|arg| Ok(String::from_utf8(STANDARD.decode(arg)?)?))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            assert_eq!(replay, initial);
+            assert_eq!(
+                STANDARD.decode(reported_cwd)?,
+                cwd.to_str().unwrap().as_bytes()
+            );
+            if quit {
+                assert_eq!(actions.get(1).map(String::as_str), Some("clear=1"));
+            }
+            let exit = tokio::time::timeout(Duration::from_secs(5), &mut child.exit_rx).await;
+            if exit.is_err() {
+                child.session.terminate();
+            }
+            if quit {
+                assert_eq!(exit??, 0);
+            } else {
+                assert_ne!(exit??, 0, "test pane should end abruptly");
+            }
         }
-        output
-    })
-    .await;
-    if output.is_err() {
-        spawned.session.terminate();
     }
-    let output = String::from_utf8(output?)?;
-    assert_eq!(spawned.exit_rx.await?, 0, "{output}");
-    assert!(!output.contains(TOKEN));
-    let actions = output
-        .split("\x1b]7577;")
-        .skip(1)
-        .map(|tail| {
-            let (frame, _) = tail.split_once("\x1b\\").unwrap();
-            let (body, mac) = frame.rsplit_once(":mac=").unwrap();
-            assert_eq!(mac, format!("{:x}", Sha256::digest(format!("{body}:{TOKEN}"))));
-            body.splitn(3, ':').nth(2).unwrap()
-        })
-        .collect::<Vec<_>>();
-    let action = |id: ThreadId| {
-        let cwd = STANDARD.encode(cwd.to_str().unwrap());
-        let id = id.to_string();
-        let argv = [exe.to_str().unwrap(), "resume", &id, "--no-daemon"]
-            .map(|arg| STANDARD.encode(arg))
-            .join(",");
-        format!("argv={argv}:cwd={cwd}")
-    };
-    let expected = [action(id), "clear=1".to_owned(), action(next)];
-    assert_eq!(actions, expected);
     Ok(())
 }
 

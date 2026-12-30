@@ -10,6 +10,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use windows_sys::Win32::Foundation::MAX_PATH;
 use windows_sys::Win32::Globalization::CSTR_EQUAL;
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
 use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
@@ -45,17 +46,44 @@ pub(super) fn local_path(path: &Path) -> Option<&Path> {
 }
 
 pub(super) fn executable_path(path: &Path) -> Option<&Path> {
-    let path = local_path(path)?;
+    let path = wire_path(path)?;
     path.extension()?
         .eq_ignore_ascii_case("exe")
         .then_some(path)
 }
 
-pub(super) fn inspect_executable(path: &Path) -> Option<()> {
-    let canonical = dunce::canonicalize(path).ok()?;
-    if executable_path(&canonical)? != path {
-        return None;
+pub(super) fn wire_path(path: &Path) -> Option<&Path> {
+    let path = local_path(path)?;
+    // The restoring process may not be long-path-aware. A regular Win32 path
+    // must leave room for its NUL terminator within MAX_PATH.
+    (path.as_os_str().encode_wide().count() < MAX_PATH as usize).then_some(path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExecutableIdentity {
+    volume: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+impl ExecutableIdentity {
+    pub(super) fn capture(raw: &Path, wire: &Path) -> Option<Self> {
+        // Keep both handles open while comparing physical file identities.
+        let (_raw_file, identity) = open_executable(raw)?;
+        let (_wire_file, wire_identity) = open_executable(wire)?;
+        (identity == wire_identity).then_some(identity)
     }
+
+    pub(super) fn matches_wire_path(self, path: &Path) -> bool {
+        dunce::canonicalize(path)
+            .ok()
+            .filter(|canonical| executable_path(canonical) == Some(path))
+            .and_then(|_| open_executable(path))
+            .is_some_and(|(_, identity)| identity == self)
+    }
+}
+
+fn open_executable(path: &Path) -> Option<(fs::File, ExecutableIdentity)> {
     let file = fs::File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -75,7 +103,14 @@ pub(super) fn inspect_executable(path: &Path) -> Option<()> {
     };
     // Another hard link can put the same executable in a writable location
     // outside of its advertised directory.
-    (info.nNumberOfLinks == 1).then_some(())
+    (info.nNumberOfLinks == 1 && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0)).then_some((
+        file,
+        ExecutableIdentity {
+            volume: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        },
+    ))
 }
 
 fn same_component(left: &OsStr, right: &OsStr) -> bool {

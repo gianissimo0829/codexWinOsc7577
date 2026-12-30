@@ -102,7 +102,10 @@ fn non_inheritable_environment_is_removed_after_policy_overrides() {
                 "configured-noise-token".to_string(),
             ),
             #[cfg(windows)]
-            ("Program_Resume_Token".into(), "configured-pane-token".into()),
+            (
+                "Program_Resume_Token".into(),
+                "configured-pane-token".into(),
+            ),
         ]),
         ..Default::default()
     };

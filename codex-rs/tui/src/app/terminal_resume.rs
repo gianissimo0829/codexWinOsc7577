@@ -15,7 +15,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest as _;
 use sha2::Sha256;
@@ -32,12 +31,15 @@ const FRAMING_BYTES: usize = "\x1b]7577;:mac=\x1b\\".len() + 64;
 pub(crate) struct Launch {
     token: String,
     executable: String,
+    #[cfg(windows)]
+    identity: windows::ExecutableIdentity,
     no_daemon: bool,
 }
 
 impl Launch {
-    fn new(token: String, executable: &AbsolutePathBuf, no_daemon: bool) -> Option<Self> {
+    fn new(token: String, executable: &Path, no_daemon: bool) -> Option<Self> {
         if !cfg!(any(unix, windows))
+            || !executable.is_absolute()
             || !(22..=64).contains(&token.len())
             || !token
                 .bytes()
@@ -45,9 +47,12 @@ impl Launch {
         {
             return None;
         }
-        let executable = executable.as_path();
         #[cfg(windows)]
-        let executable = windows::executable_path(executable)?;
+        let (executable, identity) = {
+            let wire = windows::executable_path(executable)?;
+            let identity = windows::ExecutableIdentity::capture(executable, wire)?;
+            (wire, identity)
+        };
         let executable = executable.to_str()?;
         if executable.contains(char::is_control) {
             return None;
@@ -55,6 +60,8 @@ impl Launch {
         Some(Self {
             token,
             executable: executable.to_owned(),
+            #[cfg(windows)]
+            identity,
             no_daemon,
         })
     }
@@ -62,19 +69,17 @@ impl Launch {
 
 fn report_path(path: &Path) -> Option<&str> {
     #[cfg(windows)]
-    let path = windows::local_path(path)?;
+    let path = windows::wire_path(path)?;
     let path = path.to_str()?;
     (!path.contains(char::is_control)).then_some(path)
 }
 
 impl crate::Cli {
-    /// Use the same canonical executable the CLI retained for daemon management.
-    pub fn configure_terminal_resume(&mut self, token: Option<String>) {
+    /// Validate the CLI's canonical native executable before path normalization.
+    pub fn configure_terminal_resume(&mut self, token: Option<String>, executable: Option<&Path>) {
         self.terminal_resume = token
             .filter(|_| crate::terminal_capabilities::can_report_program_resume())
-            .and_then(|token| {
-                Launch::new(token, self.daemon_cli_executable.as_ref()?, self.no_daemon)
-            });
+            .and_then(|token| Launch::new(token, executable?, self.no_daemon));
     }
 }
 
@@ -89,9 +94,8 @@ pub(crate) fn uses_default_home(codex_home: &Path, user_home: &Path) -> bool {
     {
         // Resolve both sides. Windows may spell the same home with an 8.3 alias,
         // a junction, different case or a verbatim drive prefix.
-        dunce::canonicalize(default).is_ok_and(|default| {
-            dunce::canonicalize(codex_home).is_ok_and(|home| default == home)
-        })
+        dunce::canonicalize(default)
+            .is_ok_and(|default| dunce::canonicalize(codex_home).is_ok_and(|home| default == home))
     }
     #[cfg(not(windows))]
     {
@@ -236,6 +240,8 @@ impl Reporter {
             // Drop the previous result and clear its record while checking the new context.
             self.probe = self.path.clone().map(|path| {
                 let executable = self.launch.executable.clone();
+                #[cfg(windows)]
+                let identity = self.launch.identity;
                 let grants = self.grants.clone();
                 Task::spawn(async move {
                     // A blank composer needs just one check. Once the first
@@ -249,7 +255,7 @@ impl Reporter {
                             return tokio::task::spawn_blocking(move || {
                                 let executable = Path::new(&executable);
                                 #[cfg(windows)]
-                                if windows::inspect_executable(executable).is_none() {
+                                if !identity.matches_wire_path(executable) {
                                     return false;
                                 }
                                 grants

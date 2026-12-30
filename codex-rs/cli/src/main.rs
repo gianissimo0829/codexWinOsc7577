@@ -1209,7 +1209,7 @@ async fn dispatch_cli(
     }
 
     let launch_tui = move |mut interactive: TuiCli, remote, auth_token_env, arg0_paths| async move {
-        interactive.configure_terminal_resume(resume_token);
+        interactive.configure_terminal_resume(resume_token, daemon_cli_executable.as_deref());
         let exit_info =
             run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())

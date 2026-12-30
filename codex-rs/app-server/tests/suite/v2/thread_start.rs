@@ -2227,7 +2227,8 @@ async fn thread_start_without_implicit_trust_preserves_startup_behavior() -> Res
                 "echo startup-hook-marker\r\n",
             ),
         )?;
-        "cmd.exe /D /C resume-hook-probe.cmd"
+        // Invoke the fixture explicitly so it works under either PowerShell or CMD.
+        r"cmd.exe /D /C .\resume-hook-probe.cmd"
     } else {
         "echo startup-hook-marker"
     };

@@ -268,6 +268,7 @@ const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
   env,
 });
+delete env.OSC7577_TOKEN;
 
 child.on("error", (err) => {
   // Typically triggered when the binary is missing or not executable.

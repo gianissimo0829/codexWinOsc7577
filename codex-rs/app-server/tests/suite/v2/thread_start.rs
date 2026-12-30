@@ -2217,22 +2217,47 @@ async fn thread_start_without_implicit_trust_preserves_startup_behavior() -> Res
     let codex_home = TempDir::new()?;
     let cwd = TempDir::new()?;
     std::fs::write(codex_home.path().join("AGENTS.md"), "startup-guide-marker")?;
+    let hook = if cfg!(windows) {
+        std::fs::write(
+            cwd.path().join("resume-hook-probe.cmd"),
+            concat!(
+                "@echo off\r\n",
+                "if defined OSC7577_TOKEN echo inherited-resume-credential\r\n",
+                "if defined PROGRAM_RESUME_TOKEN echo inherited-resume-credential\r\n",
+                "echo startup-hook-marker\r\n",
+            ),
+        )?;
+        "cmd.exe /D /C resume-hook-probe.cmd"
+    } else {
+        "echo startup-hook-marker"
+    };
     create_config_toml(
         codex_home.path(),
         &server.uri(),
         r#"sandbox_mode = "read-only""#,
-        r#"
+        &format!(
+            r#"
 [[hooks.SessionStart]]
 matcher = "^startup$"
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "echo startup-hook-marker"
+command = "{hook}"
 "#,
+        ),
     )?;
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
-        .await?;
+    let builder = TestAppServer::builder().with_codex_home(codex_home.path());
+    #[cfg(windows)]
+    let builder = {
+        std::fs::write(
+            codex_home.path().join(".env"),
+            "oSc7577_ToKeN=dotenv-pane-token-0123456789\n",
+        )?;
+        builder.with_env_overrides(&[
+            ("Osc7577_Token", Some("test-pane-token-0123456789")),
+            ("Program_Resume_Token", Some("test-legacy-token-0123456789")),
+        ])
+    };
+    let mut mcp = builder.build_initialized().await?;
     let id = mcp
         .send_hooks_list_request(HooksListParams {
             cwds: vec![cwd.path().to_path_buf()],
@@ -2287,6 +2312,7 @@ command = "echo startup-hook-marker"
         let input = body["input"].to_string();
         assert_eq!(input.matches("startup-hook-marker").count(), 1);
         assert!(input.contains("startup-guide-marker"));
+        assert!(!input.contains("inherited-resume-credential"));
     }
     Ok(())
 }

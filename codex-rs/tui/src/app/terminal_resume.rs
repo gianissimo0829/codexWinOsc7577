@@ -20,6 +20,9 @@ use codex_utils_path_uri::PathUri;
 use sha2::Digest as _;
 use sha2::Sha256;
 
+#[cfg(windows)]
+mod windows;
+
 // Stay within the minimum full sequence size supported by OSC 7577 terminals.
 const MAX_REPORT_BYTES: usize = 2048;
 const FRAMING_BYTES: usize = "\x1b]7577;:mac=\x1b\\".len() + 64;
@@ -28,14 +31,13 @@ const FRAMING_BYTES: usize = "\x1b]7577;:mac=\x1b\\".len() + 64;
 #[debug("Launch([redacted])")]
 pub(crate) struct Launch {
     token: String,
-    executable: AbsolutePathBuf,
+    executable: String,
     no_daemon: bool,
 }
 
 impl Launch {
     fn new(token: String, executable: &AbsolutePathBuf, no_daemon: bool) -> Option<Self> {
-        if !cfg!(unix)
-            || executable.as_path().to_str()?.contains(char::is_control)
+        if !cfg!(any(unix, windows))
             || !(22..=64).contains(&token.len())
             || !token
                 .bytes()
@@ -43,12 +45,26 @@ impl Launch {
         {
             return None;
         }
+        let executable = executable.as_path();
+        #[cfg(windows)]
+        let executable = windows::executable_path(executable)?;
+        let executable = executable.to_str()?;
+        if executable.contains(char::is_control) {
+            return None;
+        }
         Some(Self {
             token,
-            executable: executable.clone(),
+            executable: executable.to_owned(),
             no_daemon,
         })
     }
+}
+
+fn report_path(path: &Path) -> Option<&str> {
+    #[cfg(windows)]
+    let path = windows::local_path(path)?;
+    let path = path.to_str()?;
+    (!path.contains(char::is_control)).then_some(path)
 }
 
 impl crate::Cli {
@@ -66,7 +82,21 @@ impl crate::Cli {
 /// directory can itself be a symlink, while explicit overrides are canonicalized.
 pub(crate) fn uses_default_home(codex_home: &Path, user_home: &Path) -> bool {
     let default = user_home.join(".codex");
-    default == codex_home || dunce::canonicalize(default).is_ok_and(|path| path == codex_home)
+    if default == codex_home {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Resolve both sides. Windows may spell the same home with an 8.3 alias,
+        // a junction, different case or a verbatim drive prefix.
+        dunce::canonicalize(default).is_ok_and(|default| {
+            dunce::canonicalize(codex_home).is_ok_and(|home| default == home)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        dunce::canonicalize(default).is_ok_and(|path| path == codex_home)
+    }
 }
 
 // An embedded client can have a richer profile than the server's projection.
@@ -92,6 +122,12 @@ impl WriteAccess {
 
     // Exclude project installations and known write grants. The terminal must
     // still verify file identity when it restores the pane after Codex exits.
+    #[cfg(windows)]
+    fn allows_installation(&self, exe: &Path) -> Option<()> {
+        windows::allows_installation(self, exe)
+    }
+
+    #[cfg(not(windows))]
     fn allows_installation(&self, exe: &Path) -> Option<()> {
         let cwd = std::fs::canonicalize(self.server.cwd.to_abs_path().ok()?).ok()?;
         let project = codex_git_utils::get_git_repo_root(&cwd);
@@ -211,9 +247,14 @@ impl Reporter {
                             .is_ok_and(crate::app::is_saved_rollout)
                         {
                             return tokio::task::spawn_blocking(move || {
+                                let executable = Path::new(&executable);
+                                #[cfg(windows)]
+                                if windows::inspect_executable(executable).is_none() {
+                                    return false;
+                                }
                                 grants
                                     .iter()
-                                    .all(|g| g.allows_installation(executable.as_path()).is_some())
+                                    .all(|g| g.allows_installation(executable).is_some())
                             })
                             .await
                             .unwrap_or(false);
@@ -256,9 +297,8 @@ impl Reporter {
         if let Some((thread_id, cwd)) = target {
             // Let resume choose its backend again unless the launch disabled the daemon.
             let id = thread_id.to_string();
-            let exe = self.launch.executable.as_path();
             body.push_str("argv=");
-            STANDARD.encode_string(exe.as_os_str().as_encoded_bytes(), &mut body);
+            STANDARD.encode_string(&self.launch.executable, &mut body);
             let flag = self.launch.no_daemon.then_some("--no-daemon");
             for arg in ["resume", &id].into_iter().chain(flag) {
                 body.push(',');
@@ -267,8 +307,7 @@ impl Reporter {
             // The UUID is sufficient to resume. Omit the optional directory if
             // it cannot be represented or would make the terminal drop the report.
             if let Ok(path) = cwd.to_abs_path()
-                && let Some(path) = path.as_path().to_str()
-                && !path.contains(char::is_control)
+                && let Some(path) = report_path(path.as_path())
             {
                 let encoded = STANDARD.encode(path);
                 if FRAMING_BYTES + body.len() + ":cwd=".len() + encoded.len() <= MAX_REPORT_BYTES {

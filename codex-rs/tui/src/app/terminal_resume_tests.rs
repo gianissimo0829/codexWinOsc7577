@@ -1,11 +1,11 @@
 #![cfg(test)]
 
 use super::*;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::app::tests::test_thread_session;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use futures::FutureExt;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use pretty_assertions::assert_eq;
 
 const TOKEN: &str = "test-pane-token-0123456789";
@@ -23,7 +23,7 @@ fn restore_requires_the_default_codex_home() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn resume_requires_platform_executable_checks() {
     assert!(launch(TOKEN.into(), &std::env::current_exe().unwrap()).is_none());
@@ -44,7 +44,99 @@ fn validates_the_native_path_and_redacts_the_token() {
     assert!(!format!("{valid:?}").contains(TOKEN));
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[test]
+fn windows_tests_local_exe_spelling_and_aliases() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let exe = test_executable(dir.path())?;
+    let exe_text = exe.to_str().unwrap();
+    let verbatim = PathBuf::from(format!(r"\\?\{exe_text}"));
+    let launch = launch(TOKEN.into(), &verbatim).unwrap();
+    assert_eq!(launch.executable, exe_text);
+    assert!(!format!("{launch:?}").contains(TOKEN));
+    assert!(windows::inspect_executable(&exe).is_some());
+    let alias = dir.path().join("another name.exe");
+    std::fs::hard_link(&exe, &alias)?;
+    assert!(windows::inspect_executable(&exe).is_none());
+    std::fs::remove_file(alias)?;
+
+    for name in [
+        "codex.cmd",
+        "codex.exe:stream",
+        "aux.exe",
+        "codex.exe.",
+        "codex.exe ",
+        "unknown\n.exe",
+    ] {
+        assert!(windows::executable_path(&dir.path().join(name)).is_none());
+    }
+    for path in [
+        r"C:codex.exe",
+        r"\codex.exe",
+        r"\\server\share\codex.exe",
+        r"\\?\UNC\server\share\codex.exe",
+        r"\\.\C:\codex.exe",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\codex.exe",
+    ] {
+        assert!(windows::executable_path(Path::new(path)).is_none());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_case_aliases_of_project_and_writable_installations() -> color_eyre::Result<()> {
+    use codex_protocol::permissions::NetworkSandboxPolicy;
+
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let sibling = bin.path().join("nested");
+    std::fs::create_dir(&sibling)?;
+    let exe = test_executable(&sibling)?;
+    let mut session = confirmed_session(project.path());
+    let profile = PermissionProfile::read_only();
+    session.permission_profile = profile.clone();
+    let confirmed = Arc::make_mut(session.confirmed_permissions.as_mut().unwrap());
+    confirmed.profile = profile;
+    let upper = PathBuf::from(sibling.to_str().unwrap().to_uppercase());
+    let permissions = WriteAccess::for_session(&session).unwrap();
+    assert!(permissions.allows_installation(&exe).is_some());
+    assert!(
+        permissions
+            .allows_installation(&test_executable(project.path())?)
+            .is_none()
+    );
+
+    session.permission_profile = PermissionProfile::workspace_write_with_path_uris(
+        &[PathUri::from_host_native_path(&upper)?],
+        NetworkSandboxPolicy::Restricted,
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    );
+    assert!(
+        WriteAccess::for_session(&session)
+            .unwrap()
+            .allows_installation(&exe)
+            .is_none()
+    );
+
+    session.permission_profile = PermissionProfile::read_only();
+    session
+        .runtime_workspace_roots
+        .push(PathUri::from_host_native_path(upper)?);
+    Arc::make_mut(session.confirmed_permissions.as_mut().unwrap())
+        .roots
+        .clone_from(&session.runtime_workspace_roots);
+    assert!(
+        WriteAccess::for_session(&session)
+            .unwrap()
+            .allows_installation(&exe)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
 fn confirmed_session(cwd: &Path) -> ThreadSessionState {
     let mut chat = test_thread_session(ThreadId::new(), cwd.to_owned());
     chat.runtime_workspace_roots
@@ -61,7 +153,117 @@ fn confirmed_session(cwd: &Path) -> ThreadSessionState {
     chat
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+fn test_executable(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = dir.join(if cfg!(windows) {
+        "Codex test & \u{6d4b}\u{8bd5}.exe"
+    } else {
+        "installed cli"
+    });
+    std::fs::write(&path, "fixture")?;
+    dunce::canonicalize(path)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_conpty_transports_authenticated_resume_and_clear() -> color_eyre::Result<()> {
+    use windows_sys::Win32::System::Console::ENABLE_PROCESSED_OUTPUT;
+    use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+    use windows_sys::Win32::System::Console::SetConsoleMode;
+
+    const CHILD: &str = "CODEX_TEST_RESUME_CONPTY_CHILD";
+    const TEST: &str =
+        "app::terminal_resume::tests::windows_conpty_transports_authenticated_resume_and_clear";
+    let id = ThreadId::from_string("00000000-0000-0000-0000-000000000757")?;
+    let next = ThreadId::from_string("00000000-0000-0000-0000-000000000758")?;
+    if let Some(exe) = std::env::var_os(CHILD) {
+        use std::os::windows::io::AsRawHandle;
+
+        assert!(crate::terminal_capabilities::can_report_program_resume());
+        let handle = std::io::stdout().as_raw_handle();
+        let mut mode = 0;
+        // SAFETY: stdout is attached to the test-owned pseudoconsole.
+        assert_ne!(unsafe { GetConsoleMode(handle, &mut mode) }, 0);
+        let mode = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        assert_ne!(unsafe { SetConsoleMode(handle, mode) }, 0);
+
+        let cwd = PathUri::from_host_native_path(std::env::current_dir()?)?;
+        let mut reporter = Reporter::new(launch(TOKEN.into(), Path::new(&exe)).unwrap());
+        let mut out = std::io::stdout();
+        reporter.publish(Some((id, &cwd)), &mut out);
+        reporter.clear(&mut out);
+        reporter.publish(Some((next, &cwd)), &mut out);
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().join("workspace & \u{6d4b}\u{8bd5}");
+    std::fs::create_dir(&cwd)?;
+    let exe = test_executable(dir.path())?;
+    let program = std::env::current_exe()?;
+    let args = ["--exact", TEST, "--nocapture"].map(str::to_owned);
+    let mut env = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, _)| {
+            ["SystemRoot", "WINDIR", "PATH", "TEMP", "TMP"]
+                .iter()
+                .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    env.insert(CHILD.into(), exe.to_str().unwrap().into());
+    env.insert("TERM".into(), "xterm-256color".into());
+    let mut spawned = codex_utils_pty::spawn_pty_process(
+        program.as_os_str(),
+        &args,
+        &cwd,
+        &env,
+        /*arg0*/ &None,
+        codex_utils_pty::TerminalSize {
+            rows: 24,
+            cols: 100,
+        },
+        codex_utils_pty::ChildFds::Inherited(&[]),
+    )
+    .await?;
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut output = Vec::new();
+        while let Some(bytes) = spawned.stdout_rx.recv().await {
+            output.extend(bytes);
+        }
+        output
+    })
+    .await;
+    if output.is_err() {
+        spawned.session.terminate();
+    }
+    let output = String::from_utf8(output?)?;
+    assert_eq!(spawned.exit_rx.await?, 0, "{output}");
+    assert!(!output.contains(TOKEN));
+    let actions = output
+        .split("\x1b]7577;")
+        .skip(1)
+        .map(|tail| {
+            let (frame, _) = tail.split_once("\x1b\\").unwrap();
+            let (body, mac) = frame.rsplit_once(":mac=").unwrap();
+            assert_eq!(mac, format!("{:x}", Sha256::digest(format!("{body}:{TOKEN}"))));
+            body.splitn(3, ':').nth(2).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let action = |id: ThreadId| {
+        let cwd = STANDARD.encode(cwd.to_str().unwrap());
+        let id = id.to_string();
+        let argv = [exe.to_str().unwrap(), "resume", &id, "--no-daemon"]
+            .map(|arg| STANDARD.encode(arg))
+            .join(",");
+        format!("argv={argv}:cwd={cwd}")
+    };
+    let expected = [action(id), "clear=1".to_owned(), action(next)];
+    assert_eq!(actions, expected);
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn saved_chat_switch_handoff_and_clear() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -70,7 +272,7 @@ async fn saved_chat_switch_handoff_and_clear() -> std::io::Result<()> {
     chat.rollout_path = Some(path.clone());
     std::fs::write(&path, "")?;
     let bin = tempfile::tempdir()?;
-    let exe = bin.path().canonicalize()?.join("installed cli");
+    let exe = test_executable(bin.path())?;
     let mut reporter = Reporter::new(launch(TOKEN.into(), &exe).unwrap());
     let mut output = Vec::new();
     let take = |buf: &mut Vec<u8>| String::from_utf8(std::mem::take(buf)).unwrap();
@@ -97,7 +299,8 @@ async fn saved_chat_switch_handoff_and_clear() -> std::io::Result<()> {
 
     // If the directory cannot be represented, the command still identifies the chat.
     let flag = STANDARD.encode("--no-daemon");
-    for name in ["line\nbreak".to_owned(), "x".repeat(MAX_REPORT_BYTES)] {
+    let lossy_cwd = if cfg!(windows) { "NUL" } else { "line\nbreak" };
+    for name in [lossy_cwd.to_owned(), "x".repeat(MAX_REPORT_BYTES)] {
         chat.cwd = PathUri::from_host_native_path(dir.path().join(name))?;
         reporter.publish(Some((chat.thread_id, &chat.cwd)), &mut output);
         assert!(output.len() <= MAX_REPORT_BYTES);
@@ -128,7 +331,7 @@ async fn saved_chat_switch_handoff_and_clear() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn background_side_grants_withdraw_and_recheck_the_parent_record() -> color_eyre::Result<()> {
     use crate::app::side::SideThreadState;
@@ -136,7 +339,7 @@ async fn background_side_grants_withdraw_and_recheck_the_parent_record() -> colo
 
     let project = tempfile::tempdir()?;
     let bin = tempfile::tempdir()?;
-    let exe = bin.path().canonicalize()?.join("codex");
+    let exe = test_executable(bin.path())?;
     let mut reporter = Reporter::new(launch(TOKEN.into(), &exe).unwrap());
     let mut app = crate::app::test_support::make_test_app().await;
     let mut parent = confirmed_session(project.path());

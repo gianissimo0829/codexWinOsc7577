@@ -20,6 +20,11 @@ pub const NON_INHERITABLE_ENV_VARS: &[&str] = &[
     CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR,
     "NODE_REPL_AUTH_TOKEN",
     "CODEX_GUARDIAN_DECISIONS_API_KEY",
+    // Only the foreground Windows TUI receives the pane's resume credential.
+    #[cfg(windows)]
+    "OSC7577_TOKEN",
+    #[cfg(windows)]
+    "PROGRAM_RESUME_TOKEN",
     OPENAI_FEDERATION_RULE_ID_ENV_VAR,
     OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
     OPENAI_IDENTITY_TOKEN_SOURCE_ENV_VAR,

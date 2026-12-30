@@ -28,6 +28,11 @@ pub const TERMINAL_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
 // Older draft terminals also pass a credential. Strip it, but never report with it.
 const LEGACY_RESUME_TOKEN_ENV: &str = "PROGRAM_RESUME_TOKEN";
 
+fn is_terminal_resume_env(key: &str) -> bool {
+    key.eq_ignore_ascii_case(TERMINAL_RESUME_TOKEN_ENV)
+        || key.eq_ignore_ascii_case(LEGACY_RESUME_TOKEN_ENV)
+}
+
 const APPLY_PATCH_ARG0: &str = "apply_patch";
 const MISSPELLED_APPLY_PATCH_ARG0: &str = "applypatch";
 const LOCK_FILENAME: &str = ".lock";
@@ -78,6 +83,15 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
             #[cfg(target_os = "linux")]
             linux_startup_env::scrub_value(key);
             std::env::remove_var(key);
+        }
+    }
+    // CreateProcess can supply an explicit environment block with duplicate
+    // case-insensitive keys. Remove any remaining entries before spawning.
+    #[cfg(windows)]
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(is_terminal_resume_env) {
+            // SAFETY: startup is still single-threaded, as above.
+            unsafe { std::env::remove_var(key) };
         }
     }
 
@@ -338,8 +352,7 @@ where
             Err(_) => continue,
         };
         if !key.to_ascii_uppercase().starts_with(ILLEGAL_ENV_VAR_PREFIX)
-            && !key.eq_ignore_ascii_case(TERMINAL_RESUME_TOKEN_ENV)
-            && !key.eq_ignore_ascii_case(LEGACY_RESUME_TOKEN_ENV)
+            && !is_terminal_resume_env(&key)
         {
             // It is safe to call set_var() because our process is
             // single-threaded at this point in its execution.

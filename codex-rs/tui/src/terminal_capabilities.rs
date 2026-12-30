@@ -253,6 +253,10 @@ fn file_link_host() -> Option<FileLinkHost> {
 
 /// Only a local foreground terminal can associate a resume report with this PID.
 pub(crate) fn can_report_program_resume() -> bool {
+    #[cfg(windows)]
+    if !windows_resume_console() {
+        return false;
+    }
     std::io::stdin().is_terminal()
         && direct_stdout()
         && is_direct_local_terminal(
@@ -260,6 +264,28 @@ pub(crate) fn can_report_program_resume() -> bool {
             std::env::var("TERM").ok().as_deref(),
             is_ssh_session(),
         )
+}
+
+#[cfg(windows)]
+fn windows_resume_console() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+
+    let handles = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+    ];
+    // Require real console handles, including ConPTY. Windows IsTerminal also
+    // recognizes MSYS/Cygwin pipes, which are a separate transport.
+    handles.into_iter().all(|handle| {
+        let mut mode = 0;
+        // SAFETY: the standard handle is borrowed and the output is writable.
+        unsafe { GetConsoleMode(handle, &mut mode) != 0 }
+    }) && !is_tmux_session()
+        && !zellij_session()
+        && std::env::var_os("SSH_CLIENT").is_none()
+        && std::env::var_os("MOSH_IP").is_none()
+        && std::env::var("REMOTE_CONTAINERS").as_deref() != Ok("true")
 }
 
 fn is_direct_local_terminal(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> bool {

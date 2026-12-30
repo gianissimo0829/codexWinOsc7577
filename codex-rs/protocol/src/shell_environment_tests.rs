@@ -80,6 +80,8 @@ fn non_inheritable_environment_is_removed_after_policy_overrides() {
             "codex_exec_server_noise_auth_token".to_string(),
             "inherited-noise-token".to_string(),
         ),
+        #[cfg(windows)]
+        ("Osc7577_Token".into(), "inherited-pane-token".into()),
     ];
     let policy = ShellEnvironmentPolicy {
         inherit: ShellEnvironmentPolicyInherit::All,
@@ -99,6 +101,8 @@ fn non_inheritable_environment_is_removed_after_policy_overrides() {
                 "Codex_Exec_Server_Noise_Auth_Token".to_string(),
                 "configured-noise-token".to_string(),
             ),
+            #[cfg(windows)]
+            ("Program_Resume_Token".into(), "configured-pane-token".into()),
         ]),
         ..Default::default()
     };

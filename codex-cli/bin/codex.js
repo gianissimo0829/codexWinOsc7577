@@ -244,9 +244,26 @@ if (process.platform !== "win32" && typeof process.execve === "function") {
 
 // Older Node versions and Windows need a child process. Spawn asynchronously
 // so Node can forward signals while the native binary is executing.
-// Node keeps its initial environment here. Only hand off pane credentials with execve.
-delete env.OSC7577_TOKEN;
-delete env.PROGRAM_RESUME_TOKEN;
+if (process.platform === "win32") {
+  // Windows has no execve. Hand off the current credential only to the native
+  // CLI, which removes it before starting any helpers or dispatching commands.
+  const resumeToken = process.env.OSC7577_TOKEN;
+  for (const key of Object.keys(env)) {
+    if (
+      ["OSC7577_TOKEN", "PROGRAM_RESUME_TOKEN"].includes(key.toUpperCase())
+    ) {
+      delete env[key];
+      delete process.env[key];
+    }
+  }
+  if (resumeToken !== undefined) {
+    env.OSC7577_TOKEN = resumeToken;
+  }
+} else {
+  // Keep the Unix spawn fallback token-free. The Unix execve path is above.
+  delete env.OSC7577_TOKEN;
+  delete env.PROGRAM_RESUME_TOKEN;
+}
 const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: "inherit",
   env,

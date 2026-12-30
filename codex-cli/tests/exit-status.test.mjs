@@ -67,6 +67,57 @@ test(
 );
 
 test(
+  "Windows npm passes only the current pane credential to the native binary",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "codex-npm-resume-"));
+    try {
+      const wrapper = await installWrapper(directory, process.execPath);
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (
+          ["OSC7577_TOKEN", "PROGRAM_RESUME_TOKEN"].includes(key.toUpperCase())
+        ) {
+          delete env[key];
+        }
+      }
+      const probe = `
+        const assert = require("node:assert/strict");
+        assert.equal(process.env.PROGRAM_RESUME_TOKEN, undefined);
+        assert.equal(process.env.OSC7577_TOKEN_CONTROL, "preserved");
+        assert.deepEqual(
+          Object.keys(process.env).filter((key) => key.toUpperCase() === "OSC7577_TOKEN"),
+          process.argv[1] === "current" ? ["OSC7577_TOKEN"] : [],
+        );
+        if (process.argv[1] === "current") {
+          assert.equal(process.env.OSC7577_TOKEN, "test-pane-token-0123456789");
+        }
+      `;
+      for (const current of [false, true]) {
+        const result = spawnSync(
+          process.execPath,
+          [wrapper, "-e", probe, current ? "current" : "none"],
+          {
+            env: {
+              ...env,
+              ...(current ? { Osc7577_Token: "test-pane-token-0123456789" } : {}),
+              pRoGrAm_ReSuMe_ToKeN: "test-legacy-token-0123456789",
+              OSC7577_TOKEN_CONTROL: "preserved",
+            },
+            encoding: "utf8",
+            timeout: 10_000,
+          },
+        );
+        assert.equal(result.error, undefined);
+        assert.equal(result.status, 0, result.stderr);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   "the npm spawn fallback strips pane credentials and forwards a second SIGTERM",
   { skip: process.platform === "win32" },
   async () => {

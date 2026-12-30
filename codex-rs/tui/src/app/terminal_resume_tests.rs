@@ -222,9 +222,14 @@ fn windows_conpty_reporter_fixture() -> anyhow::Result<()> {
     let Ok(executable) = std::env::var("CODEX_TEST_RESUME_EXE") else {
         return Ok(());
     };
-    let token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV)?;
+    // The test binary's arg0 constructor already scrubbed the pane environment.
+    // Recreate the synthetic token that main would have copied before dispatch.
+    assert!(std::env::var_os(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).is_none());
+    assert!(std::env::var_os("PROGRAM_RESUME_TOKEN").is_none());
+    let attempt = std::env::var("CODEX_TEST_RESUME_ATTEMPT")?;
     let id = ThreadId::from_string(&std::env::var("CODEX_TEST_RESUME_ID")?)?;
-    let mode = std::env::var("CODEX_TEST_RESUME_MODE")?;
+    let mode = std::env::var("CODEX_TEST_RESUME_MODE").unwrap_or_default();
+    let token = format!("{TOKEN}{mode}-{attempt}");
     let mut cli = crate::Cli::try_parse_from(
         ["codex"]
             .into_iter()
@@ -296,6 +301,8 @@ async fn windows_conpty_recovery_registers_again_with_each_pane_token() -> anyho
                 replay.get(3).cloned().unwrap_or_default(),
             );
             env.insert(codex_arg0::TERMINAL_RESUME_TOKEN_ENV.into(), token.clone());
+            env.insert("PROGRAM_RESUME_TOKEN".into(), "legacy-test-token".into());
+            env.insert("CODEX_TEST_RESUME_ATTEMPT".into(), attempt.to_string());
             if quit {
                 env.insert("CODEX_TEST_RESUME_QUIT".into(), "1".into());
             } else {

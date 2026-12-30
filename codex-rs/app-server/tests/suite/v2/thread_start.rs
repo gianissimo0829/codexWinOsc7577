@@ -2218,16 +2218,14 @@ async fn thread_start_without_implicit_trust_preserves_startup_behavior() -> Res
     let cwd = TempDir::new()?;
     std::fs::write(codex_home.path().join("AGENTS.md"), "startup-guide-marker")?;
     let hook = if cfg!(windows) {
-        std::fs::write(
-            cwd.path().join("resume-hook-probe.cmd"),
-            concat!(
-                "@echo off\r\n",
-                "if defined OSC7577_TOKEN echo inherited-resume-credential\r\n",
-                "if defined PROGRAM_RESUME_TOKEN echo inherited-resume-credential\r\n",
-                "echo startup-hook-marker\r\n",
-            ),
-        )?;
-        "cmd.exe /D /C resume-hook-probe.cmd"
+        // Keep the probe independent of the hook's working directory and
+        // check both names without ever printing a credential.
+        concat!(
+            "cmd.exe /D /C \"",
+            "if defined OSC7577_TOKEN (echo inherited-resume-credential) ",
+            "else if defined PROGRAM_RESUME_TOKEN (echo inherited-resume-credential) ",
+            "else (echo startup-hook-marker)\"",
+        )
     } else {
         "echo startup-hook-marker"
     };
@@ -2241,7 +2239,7 @@ async fn thread_start_without_implicit_trust_preserves_startup_behavior() -> Res
 matcher = "^startup$"
 [[hooks.SessionStart.hooks]]
 type = "command"
-command = "{hook}"
+command = '{hook}'
 "#,
         ),
     )?;
